@@ -13,12 +13,12 @@
 name: Smoke Test
 
 on:
-  push:
-    branches:
-      - 9.0.x
-  pull_request:
-    branches:
-      - 9.0.x
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'Optional test class name (or Ant glob) to run in Full_Tests instead of the full partition, e.g. TestRequest'
+        required: false
+        default: ''
 
 env:
   LC_ALL: en_US.UTF-8
@@ -34,6 +34,7 @@ jobs:
         os: [ ubuntu-latest ]
     name: JDK${{ matrix.java }} ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     steps:
     - name: Git Checkout
       uses: actions/checkout@v4
@@ -42,11 +43,54 @@ jobs:
       with:
         java-version: ${{ matrix.java }}
         distribution: zulu
+        cache: ''
+    - name: Cache Tomcat build dependencies
+      uses: actions/cache@v4
+      with:
+        path: ~/tomcat-build-libs
+        key: tomcat-build-libs-${{ runner.os }}-${{ hashFiles('build.properties.default') }}
+    - name: Install APR/OpenSSL headers
+      run: |
+        sudo apt-get update -q
+        sudo apt-get install -y -q libapr1-dev libssl-dev
+    - name: Cache tomcat-native
+      id: native-cache
+      uses: actions/cache@v4
+      with:
+        path: ${{ runner.temp }}/tcnative
+        key: native-${{ runner.os }}-${{ runner.arch }}-java25-${{ hashFiles('build.properties.default') }}
+    - name: Build tomcat-native (APR connector tests)
+      if: steps.native-cache.outputs.cache-hit != 'true'
+      run: |
+        set -euxo pipefail
+        TCN_VER=$(sed -n 's/^tomcat-native.version=//p' build.properties.default)
+        TCN_SHA=$(sed -n 's/^tomcat-native.src.checksum.value=//p' build.properties.default)
+        cd "$RUNNER_TEMP"
+        curl -fsSL --retry 5 --retry-delay 15 --retry-all-errors -o tcn.tar.gz "https://archive.apache.org/dist/tomcat/tomcat-connectors/native/${TCN_VER}/source/tomcat-native-${TCN_VER}-src.tar.gz"
+        echo "${TCN_SHA}  tcn.tar.gz" | sha512sum -c -
+        tar xzf tcn.tar.gz
+        cd "tomcat-native-${TCN_VER}-src/native"
+        ./configure --with-apr=/usr/bin/apr-1-config --with-java-home="$JAVA_HOME" --with-ssl=/usr --prefix="$RUNNER_TEMP/tcnative"
+        make -j"$(nproc)"
+        make install
+    - name: Show tomcat-native
+      run: ls -l "$RUNNER_TEMP/tcnative/lib"
+    - name: Download build dependencies (with retries)
+      run: |
+        for i in 1 2 3 4 5; do
+          ant -noinput download-compile download-test-compile && break
+          if [ "$i" -eq 5 ]; then exit 1; fi
+          sleep $((i * 15))
+        done
     - name: Build
       run: |
         ant -noinput echoproperties deploy embed test-nio test-status
       env:
-        ANT_OPTS: -Dtest.openssl.exists=false -Dtest.excludePerformance=true -Dtest.profile=smoke
+        ANT_OPTS: -Dtest.apr.loc=${{ runner.temp }}/tcnative/lib -Dtest.threads=4 -Dtest.openssl.exists=false -Dtest.excludePerformance=true -Dtest.profile=smoke
+
+    - name: Test summary (totals and skip reasons)
+      if: ${{ !cancelled() }}
+      run: bash .github/seal-test-summary.sh
 
     - name: Upload logs
       if: ${{ !cancelled() }}
@@ -57,3 +101,140 @@ jobs:
           hs_err_*.log
           output/build/logs/TEST*.txt
         retention-days: 7
+
+  Release_Jar:
+    name: Release jar (tomcat-embed-core)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+    - name: Git Checkout
+      uses: actions/checkout@v4
+    - name: Set up Java (release JDK 25)
+      uses: actions/setup-java@v4
+      with:
+        java-version: 25
+        distribution: temurin
+        cache: ''
+    - name: Cache Tomcat build dependencies
+      uses: actions/cache@v4
+      with:
+        path: ~/tomcat-build-libs
+        key: tomcat-build-libs-${{ runner.os }}-${{ hashFiles('build.properties.default') }}
+    - name: Download build dependencies (with retries)
+      run: |
+        for i in 1 2 3 4 5; do
+          ant -noinput -Drelease.java.version=99 download-compile && break
+          if [ "$i" -eq 5 ]; then exit 1; fi
+          sleep $((i * 15))
+        done
+    - name: Build embed jars
+      run: |
+        set -euxo pipefail
+        ant -version
+        java -version
+        ant -noinput -Drelease.java.version=99 embed-jars
+        VER=$(sed -n 's/^version.major=//p' build.properties.default).$(sed -n 's/^version.minor=//p' build.properties.default).$(sed -n 's/^version.build=//p' build.properties.default)
+        mkdir -p seal-dist
+        cp output/embed/tomcat-embed-core.jar "seal-dist/tomcat-embed-core-${VER}.jar"
+        ls -l seal-dist
+    - name: Upload jar
+      uses: actions/upload-artifact@v4
+      with:
+        name: tomcat-embed-core-jar
+        path: seal-dist/tomcat-embed-core-*.jar
+        if-no-files-found: error
+
+  Full_Tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - leg: catalina
+            name: 'org/apache/catalina/**/Test*.java'
+            exclude: ''
+          - leg: coyote
+            name: 'org/apache/coyote/**/Test*.java'
+            exclude: ''
+          - leg: tomcat
+            name: 'org/apache/tomcat/**/Test*.java'
+            exclude: ''
+          - leg: other
+            name: '**/Test*.java'
+            exclude: 'org/apache/catalina/**,org/apache/coyote/**,org/apache/tomcat/**'
+    name: Full tests NIO (${{ matrix.leg }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+    - name: Git Checkout
+      uses: actions/checkout@v4
+    - name: Set up Java
+      uses: actions/setup-java@v4
+      with:
+        java-version: 25
+        distribution: temurin
+        cache: ''
+    - name: Cache Tomcat build dependencies
+      uses: actions/cache@v4
+      with:
+        path: ~/tomcat-build-libs
+        key: tomcat-build-libs-${{ runner.os }}-${{ hashFiles('build.properties.default') }}
+    - name: Install APR/OpenSSL headers
+      run: |
+        sudo apt-get update -q
+        sudo apt-get install -y -q libapr1-dev libssl-dev
+    - name: Cache tomcat-native
+      id: native-cache
+      uses: actions/cache@v4
+      with:
+        path: ${{ runner.temp }}/tcnative
+        key: native-${{ runner.os }}-${{ runner.arch }}-java25-${{ hashFiles('build.properties.default') }}
+    - name: Build tomcat-native (APR connector tests)
+      if: steps.native-cache.outputs.cache-hit != 'true'
+      run: |
+        set -euxo pipefail
+        TCN_VER=$(sed -n 's/^tomcat-native.version=//p' build.properties.default)
+        TCN_SHA=$(sed -n 's/^tomcat-native.src.checksum.value=//p' build.properties.default)
+        cd "$RUNNER_TEMP"
+        curl -fsSL --retry 5 --retry-delay 15 --retry-all-errors -o tcn.tar.gz "https://archive.apache.org/dist/tomcat/tomcat-connectors/native/${TCN_VER}/source/tomcat-native-${TCN_VER}-src.tar.gz"
+        echo "${TCN_SHA}  tcn.tar.gz" | sha512sum -c -
+        tar xzf tcn.tar.gz
+        cd "tomcat-native-${TCN_VER}-src/native"
+        ./configure --with-apr=/usr/bin/apr-1-config --with-java-home="$JAVA_HOME" --with-ssl=/usr --prefix="$RUNNER_TEMP/tcnative"
+        make -j"$(nproc)"
+        make install
+    - name: Show tomcat-native
+      run: ls -l "$RUNNER_TEMP/tcnative/lib"
+    - name: Download build dependencies (with retries)
+      run: |
+        for i in 1 2 3 4 5; do
+          ant -noinput download-compile download-test-compile && break
+          if [ "$i" -eq 5 ]; then exit 1; fi
+          sleep $((i * 15))
+        done
+    - name: Run tests
+      env:
+        TEST_FILTER: ${{ inputs.test-filter }}
+        LEG_NAME: ${{ matrix.name }}
+        LEG_EXCLUDE: ${{ matrix.exclude }}
+      run: |
+        set -euxo pipefail
+        if [ -n "${TEST_FILTER}" ]; then
+          NAME="**/${TEST_FILTER}.java"
+        else
+          NAME="${LEG_NAME}"
+        fi
+        EXTRA=()
+        if [ -n "${LEG_EXCLUDE}" ]; then EXTRA+=("-Dtest.exclude=${LEG_EXCLUDE}"); fi
+        ant -noinput test-nio "-Dtest.name=${NAME}" "${EXTRA[@]}" -Dtest.threads=4 -Dtest.excludePerformance=true "-Dtest.apr.loc=${RUNNER_TEMP}/tcnative/lib" test-status
+    - name: Upload test logs
+      if: ${{ !cancelled() }}
+      uses: actions/upload-artifact@v4
+      with:
+        name: full-tests-${{ matrix.leg }}-logs
+        path: |
+          hs_err_*.log
+          output/build/logs/TEST*.txt
+        retention-days: 7
+    - name: Test summary (totals and skip reasons)
+      if: ${{ !cancelled() }}
+      run: bash .github/seal-test-summary.sh
